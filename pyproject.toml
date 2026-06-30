@@ -1,0 +1,27 @@
+[project]
+name = "gitstats-cli"
+version = "1.0.0"
+description = "A CLI that prints insightful statistics about a git repository."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3"]
+
+[project.scripts]
+gitstats = "gitstats.cli:app"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["gitstats"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

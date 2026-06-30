@@ -1,0 +1,110 @@
+"""Tests for parsing and analysis — pure parsing + integration on a temp repo."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from gitstats.analyzer import (
+    COMMIT_MARK,
+    NotAGitRepository,
+    busiest_files,
+    collect_commits,
+    commits_per_month,
+    file_type_breakdown,
+    parse_git_log,
+    run_git_log,
+    summary,
+    top_authors,
+)
+
+SAMPLE = f"""{COMMIT_MARK}
+aaa111
+Alice
+alice@example.com
+2026-01-10T10:00:00+00:00
+1\t0\tapp.py
+2\t0\tREADME.md
+{COMMIT_MARK}
+bbb222
+Bob
+bob@example.com
+2026-02-01T10:00:00+00:00
+5\t3\tapp.py
+-\t-\timage.png
+"""
+
+
+# ---- pure parser ----
+def test_parse_git_log_counts_commits() -> None:
+    commits = parse_git_log(SAMPLE)
+    assert len(commits) == 2
+    assert commits[0].author == "Alice"
+    assert commits[0].sha == "aaa111"
+
+
+def test_parse_handles_binary_files() -> None:
+    commits = parse_git_log(SAMPLE)
+    png = next(f for f in commits[1].files if f.path == "image.png")
+    assert png.added == 0 and png.deleted == 0
+
+
+def test_parse_empty_output() -> None:
+    assert parse_git_log("") == []
+
+
+def test_month_property() -> None:
+    commits = parse_git_log(SAMPLE)
+    assert commits[0].month == "2026-01"
+    assert commits[1].month == "2026-02"
+
+
+# ---- analysis functions ----
+def test_commits_per_month_sorted() -> None:
+    months = commits_per_month(parse_git_log(SAMPLE))
+    assert months == {"2026-01": 1, "2026-02": 1}
+
+
+def test_top_authors() -> None:
+    commits = parse_git_log(SAMPLE + SAMPLE)  # double up → Alice x2, Bob x2
+    authors = dict(top_authors(commits))
+    assert authors["Alice"] == 2
+    assert authors["Bob"] == 2
+
+
+def test_file_type_breakdown() -> None:
+    breakdown = dict(file_type_breakdown(parse_git_log(SAMPLE)))
+    # app.py: (1+0)+(5+3)=9 ; README.md: 2 ; image.png: 0
+    assert breakdown[".py"] == 9
+    assert breakdown[".md"] == 2
+
+
+def test_busiest_files() -> None:
+    files = dict(busiest_files(parse_git_log(SAMPLE)))
+    assert files["app.py"] == 2  # touched in both commits
+
+
+def test_summary() -> None:
+    s = summary(parse_git_log(SAMPLE))
+    assert s["commits"] == 2
+    assert s["authors"] == 2
+    assert s["lines_added"] == 1 + 2 + 5
+    assert s["first_commit"] == "2026-01-10"
+    assert s["last_commit"] == "2026-02-01"
+
+
+# ---- integration with a real temp repo ----
+def test_collect_commits_on_real_repo(git_repo: Path) -> None:
+    commits = collect_commits(git_repo)
+    assert len(commits) == 3
+    months = commits_per_month(commits)
+    assert months == {"2026-01": 2, "2026-02": 1}
+    authors = dict(top_authors(commits))
+    assert authors["Alice"] == 2
+    assert authors["Bob"] == 1
+
+
+def test_not_a_git_repo(tmp_path: Path) -> None:
+    with pytest.raises(NotAGitRepository):
+        run_git_log(tmp_path)

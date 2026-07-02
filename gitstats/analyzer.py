@@ -67,9 +67,20 @@ def run_git_log(repo_path: str | Path) -> str:
             text=True,
             check=True,
             encoding="utf-8",
+            # Git doesn't guarantee UTF-8 output (i18n.commitencoding, or
+            # metadata written under a non-UTF-8 locale, can produce invalid
+            # UTF-8 byte sequences). Replace rather than raise so a decoding
+            # oddity degrades to garbled characters instead of an unhandled
+            # UnicodeDecodeError crashing the whole command.
+            errors="replace",
         )
-    except FileNotFoundError as exc:  # git not installed
-        raise NotAGitRepository("git executable not found on PATH") from exc
+    except OSError as exc:
+        # Covers both "git" missing from PATH (FileNotFoundError) and "git"
+        # present but not invocable — e.g. permission denied, or blocked by
+        # antivirus/EDR on Windows (PermissionError). Both are OSError
+        # subclasses and neither is a subprocess.CalledProcessError (git never
+        # actually ran).
+        raise NotAGitRepository(f"Could not run git: {exc}") from exc
     except subprocess.CalledProcessError as exc:
         # `git -C <path> log` already fails with "not a git repository" on its
         # own (including from subdirectories, worktrees, and bare repos) — no
@@ -95,6 +106,13 @@ def _normalize_path(path: str) -> str:
     "{old_sub => new_sub}/tail.py" (shared prefix/suffix). Left unresolved, the
     literal string would be treated as a distinct "file", splitting the
     renamed file's history in two and showing a mangled name in the output.
+
+    Known, accepted limitation: git's raw numstat output has no escaping to
+    distinguish genuine rename notation from a literal filename that
+    coincidentally contains " => " or "{a => b}" (both valid on Linux/macOS).
+    Such filenames are vanishingly rare in practice; disambiguating them would
+    require a different, more structured git output mode (e.g. NUL-delimited
+    raw renames), which is out of scope for this tool.
     """
     if "{" in path and "}" in path and " => " in path:
         return _BRACE_RENAME_RE.sub(lambda m: m.group(2), path)

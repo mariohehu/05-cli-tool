@@ -218,3 +218,51 @@ def test_non_ascii_filenames_are_not_escaped(tmp_path: Path) -> None:
     )
     commits = collect_commits(repo)
     assert commits[0].files[0].path == fname
+
+
+def test_non_utf8_git_output_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Git doesn't guarantee UTF-8 output (e.g. i18n.commitencoding=latin1, or
+    metadata written under a non-UTF-8 locale). run_git_log must decode with
+    errors="replace" instead of letting a UnicodeDecodeError propagate as an
+    unhandled crash."""
+
+    def fake_run(cmd: object, **kwargs: object) -> subprocess.CompletedProcess:
+        raw = b"\xff\xfe not valid utf-8"
+        if kwargs.get("errors") == "replace":
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=raw.decode("utf-8", errors="replace"), stderr=""
+            )
+        # Without errors="replace", decoding raises exactly like the real
+        # subprocess.run does when text=True hits invalid bytes.
+        raw.decode("utf-8")
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    output = run_git_log(Path("."))
+    assert "�" in output  # replacement character present, not a crash
+
+
+def test_permission_error_running_git_is_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If git is on PATH but not invocable (permissions, AV/EDR block on
+    Windows), subprocess raises PermissionError — a sibling of
+    FileNotFoundError, not a CalledProcessError — which must also be
+    converted to NotAGitRepository instead of surfacing as a raw traceback."""
+
+    def raise_permission_error(*args: object, **kwargs: object) -> None:
+        raise PermissionError("git binary is not executable")
+
+    monkeypatch.setattr(subprocess, "run", raise_permission_error)
+    with pytest.raises(NotAGitRepository):
+        run_git_log(tmp_path)
+
+
+def test_normalize_path_known_limitation_literal_rename_syntax() -> None:
+    """Documents a known, accepted limitation (see _normalize_path's
+    docstring): a literal filename that coincidentally contains rename-arrow
+    syntax gets misinterpreted as a rename. Disambiguating this would need a
+    different git output mode and is out of scope for this tool."""
+    from gitstats.analyzer import _normalize_path
+
+    assert _normalize_path("report a => b.csv") == "b.csv"  # not the literal name

@@ -6,6 +6,7 @@ function over parsed data, so the analysis is unit-testable without a real repo.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -46,12 +47,15 @@ class NotAGitRepository(RuntimeError):
 def run_git_log(repo_path: str | Path) -> str:
     """Run `git log` with numstat in a parseable format. Raises if not a git repo."""
     repo = Path(repo_path)
-    if not (repo / ".git").exists():
-        raise NotAGitRepository(f"{repo} is not a git repository (no .git directory)")
     try:
         result = subprocess.run(
             [
                 "git",
+                # Emit non-ASCII paths verbatim (UTF-8) instead of octal-escaped
+                # and double-quoted (git's default core.quotepath=true), which
+                # would otherwise mangle any repo with e.g. accented filenames.
+                "-c",
+                "core.quotepath=false",
                 "-C",
                 str(repo),
                 "log",
@@ -67,6 +71,10 @@ def run_git_log(repo_path: str | Path) -> str:
     except FileNotFoundError as exc:  # git not installed
         raise NotAGitRepository("git executable not found on PATH") from exc
     except subprocess.CalledProcessError as exc:
+        # `git -C <path> log` already fails with "not a git repository" on its
+        # own (including from subdirectories, worktrees, and bare repos) — no
+        # need for a separate pre-check, which only handled the standard
+        # working-tree-root case and rejected everything else.
         raise NotAGitRepository(exc.stderr.strip() or "git log failed") from exc
     return result.stdout
 
@@ -74,6 +82,25 @@ def run_git_log(repo_path: str | Path) -> str:
 def _parse_int(token: str) -> int:
     # numstat uses "-" for binary files; treat as 0 changed lines.
     return 0 if token == "-" else int(token)
+
+
+_BRACE_RENAME_RE = re.compile(r"\{([^{}]*) => ([^{}]*)\}")
+
+
+def _normalize_path(path: str) -> str:
+    """Resolve git's rename-diff path notation to the file's current path.
+
+    With rename detection on (git's default), numstat renders a renamed file's
+    path as either "old.py => new.py" (no shared prefix) or the brace form
+    "{old_sub => new_sub}/tail.py" (shared prefix/suffix). Left unresolved, the
+    literal string would be treated as a distinct "file", splitting the
+    renamed file's history in two and showing a mangled name in the output.
+    """
+    if "{" in path and "}" in path and " => " in path:
+        return _BRACE_RENAME_RE.sub(lambda m: m.group(2), path)
+    if " => " in path:
+        return path.split(" => ", 1)[1]
+    return path
 
 
 def parse_git_log(output: str) -> list[Commit]:
@@ -106,7 +133,11 @@ def parse_git_log(output: str) -> list[Commit]:
                 continue
             added, deleted, path = parts
             commit.files.append(
-                FileChange(path=path, added=_parse_int(added), deleted=_parse_int(deleted))
+                FileChange(
+                    path=_normalize_path(path),
+                    added=_parse_int(added),
+                    deleted=_parse_int(deleted),
+                )
             )
         commits.append(commit)
     return commits

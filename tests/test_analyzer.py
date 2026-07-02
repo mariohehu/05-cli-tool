@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -108,3 +110,111 @@ def test_collect_commits_on_real_repo(git_repo: Path) -> None:
 def test_not_a_git_repo(tmp_path: Path) -> None:
     with pytest.raises(NotAGitRepository):
         run_git_log(tmp_path)
+
+
+# ---- rename normalization (pure parser) ----
+def test_parse_normalizes_simple_rename() -> None:
+    log = (
+        f"{COMMIT_MARK}\n"
+        "abc123\n"
+        "Alice\n"
+        "alice@example.com\n"
+        "2026-01-01T00:00:00+00:00\n"
+        "3\t1\told_name.py => new_name.py\n"
+    )
+    commits = parse_git_log(log)
+    assert commits[0].files[0].path == "new_name.py"
+
+
+def test_parse_normalizes_brace_rename() -> None:
+    log = (
+        f"{COMMIT_MARK}\n"
+        "abc123\n"
+        "Alice\n"
+        "alice@example.com\n"
+        "2026-01-01T00:00:00+00:00\n"
+        "0\t0\t{old_sub => new_sub}/mod.py\n"
+    )
+    commits = parse_git_log(log)
+    assert commits[0].files[0].path == "new_sub/mod.py"
+
+
+def test_busiest_files_uses_normalized_name_for_renamed_file() -> None:
+    # Without normalization, this commit's file would show up in output as the
+    # mangled literal string "old.py => new.py" instead of the current path.
+    log = (
+        f"{COMMIT_MARK}\n"
+        "a\nAlice\nalice@example.com\n2026-01-01T00:00:00+00:00\n"
+        "3\t1\told.py => new.py\n"
+    )
+    files = dict(busiest_files(parse_git_log(log)))
+    assert files == {"new.py": 1}
+    assert "old.py => new.py" not in files
+
+
+# ---- integration with a real temp repo ----
+def test_collect_commits_from_subdirectory(git_repo: Path) -> None:
+    # Running from any subdirectory of the working tree (a very common way to
+    # invoke a CLI) must work exactly like running from the repo root — git
+    # itself resolves the enclosing repository via `-C`.
+    subdir = git_repo / "some" / "nested" / "dir"
+    subdir.mkdir(parents=True)
+    commits = collect_commits(subdir)
+    assert len(commits) == 3
+
+
+def test_bare_repo_is_supported(tmp_path: Path) -> None:
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig_bare"),
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    src = tmp_path / "src"
+    src.mkdir()
+    subprocess.run(
+        ["git", "-c", "init.defaultBranch=main", "-C", str(src), "init", "-q"],
+        check=True, env=env,
+    )
+    (src / "f.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src), "add", "f.txt"], check=True, env=env)
+    subprocess.run(
+        [
+            "git", "-c", "user.name=Test", "-c", "user.email=t@example.com",
+            "-C", str(src), "commit", "-q", "-m", "init",
+        ],
+        check=True, env=env,
+    )
+    bare = tmp_path / "bare.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(src), str(bare)], check=True, env=env)
+
+    # A bare repo has no working tree and thus no ".git" subdirectory — the old
+    # pre-check would have wrongly rejected it as "not a git repository" even
+    # though it has real history.
+    commits = collect_commits(bare)
+    assert len(commits) == 1
+
+
+def test_non_ascii_filenames_are_not_escaped(tmp_path: Path) -> None:
+    repo = tmp_path / "unicode_repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig_unicode"),
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    subprocess.run(
+        ["git", "-c", "init.defaultBranch=main", "-C", str(repo), "init", "-q"],
+        check=True, env=env,
+    )
+    fname = "café.py"
+    (repo / fname).write_text("print('hi')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", fname], check=True, env=env)
+    subprocess.run(
+        [
+            "git", "-c", "user.name=Test", "-c", "user.email=t@example.com",
+            "-C", str(repo), "commit", "-q", "-m", "add unicode file",
+        ],
+        check=True, env=env,
+    )
+    commits = collect_commits(repo)
+    assert commits[0].files[0].path == fname

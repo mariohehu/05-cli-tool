@@ -139,6 +139,63 @@ def test_parse_normalizes_brace_rename() -> None:
     assert commits[0].files[0].path == "new_sub/mod.py"
 
 
+def test_parse_git_log_handles_z_suffixed_commit_date() -> None:
+    # git's `--date=iso-strict` preserves the commit's ORIGINALLY recorded UTC
+    # offset literally rather than always normalizing to "+00:00" -- a commit
+    # authored with a "Z" offset (common for CI/bot-authored commits) round-
+    # trips as e.g. "...Z". `datetime.fromisoformat()` only accepts a
+    # trailing "Z" from Python 3.11, but this project supports 3.10+.
+    log = (
+        f"{COMMIT_MARK}\n"
+        "abc123\nAlice\nalice@example.com\n2026-01-01T00:00:00Z\n"
+        "1\t0\tapp.py\n"
+    )
+    commits = parse_git_log(log)
+    assert commits[0].date.isoformat() == "2026-01-01T00:00:00+00:00"
+
+
+def test_busiest_files_unifies_a_multi_commit_rename_chain() -> None:
+    # a.py (created) -> renamed to b.py -> renamed to c.py, across three
+    # separate commits (newest first, matching real git log order). All
+    # three FileChange entries must aggregate under the file's FINAL name
+    # ("c.py"), not show up as three distinct files.
+    log = (
+        f"{COMMIT_MARK}\n"
+        "c3\nAlice\nalice@example.com\n2026-01-03T00:00:00+00:00\n"
+        "1\t1\tb.py => c.py\n"
+        f"{COMMIT_MARK}\n"
+        "c2\nAlice\nalice@example.com\n2026-01-02T00:00:00+00:00\n"
+        "1\t1\ta.py => b.py\n"
+        f"{COMMIT_MARK}\n"
+        "c1\nAlice\nalice@example.com\n2026-01-01T00:00:00+00:00\n"
+        "5\t0\ta.py\n"
+    )
+    commits = parse_git_log(log)
+    assert [c.files[0].path for c in commits] == ["c.py", "c.py", "c.py"]
+    assert dict(busiest_files(commits)) == {"c.py": 3}
+
+
+def test_rename_chain_handles_a_name_reused_across_history() -> None:
+    # a.py -> b.py -> a.py (renamed back to its original name). The alias map
+    # is built by resolving eagerly against what's already known, so there's
+    # no chain to follow (and no way to loop) at lookup time -- it must not
+    # crash or leave stale entries, and every row must resolve to "a.py",
+    # the name the file currently has as of the most recent commit.
+    log = (
+        f"{COMMIT_MARK}\n"
+        "c3\nAlice\nalice@example.com\n2026-01-03T00:00:00+00:00\n"
+        "1\t1\tb.py => a.py\n"
+        f"{COMMIT_MARK}\n"
+        "c2\nAlice\nalice@example.com\n2026-01-02T00:00:00+00:00\n"
+        "1\t1\ta.py => b.py\n"
+        f"{COMMIT_MARK}\n"
+        "c1\nAlice\nalice@example.com\n2026-01-01T00:00:00+00:00\n"
+        "5\t0\ta.py\n"
+    )
+    commits = parse_git_log(log)
+    assert [c.files[0].path for c in commits] == ["a.py", "a.py", "a.py"]
+
+
 def test_busiest_files_uses_normalized_name_for_renamed_file() -> None:
     # Without normalization, this commit's file would show up in output as the
     # mangled literal string "old.py => new.py" instead of the current path.
@@ -256,6 +313,41 @@ def test_permission_error_running_git_is_caught(
     monkeypatch.setattr(subprocess, "run", raise_permission_error)
     with pytest.raises(NotAGitRepository):
         run_git_log(tmp_path)
+
+
+def test_z_suffixed_author_date_from_real_git_does_not_crash(tmp_path: Path) -> None:
+    # git's `--date=iso-strict` preserves the ORIGINAL recorded UTC offset
+    # literally -- a commit authored with GIT_AUTHOR_DATE ending in "Z" (as
+    # CI/bot tooling commonly records, since that's what GitHub's API uses)
+    # round-trips through iso-strict as a literal "...Z" string, not
+    # "+00:00". This must parse cleanly via the real subprocess boundary, not
+    # just via the pure parser fed a hand-written "Z" string.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {
+        **os.environ,
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig_z"),
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "GIT_AUTHOR_DATE": "2024-01-01T00:00:00Z",
+        "GIT_COMMITTER_DATE": "2024-01-01T00:00:00Z",
+    }
+    subprocess.run(
+        ["git", "-c", "init.defaultBranch=main", "-C", str(repo), "init", "-q"],
+        check=True, env=env,
+    )
+    (repo / "f.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True, env=env)
+    subprocess.run(
+        [
+            "git", "-c", "user.name=Test", "-c", "user.email=t@example.com",
+            "-C", str(repo), "commit", "-q", "-m", "init",
+        ],
+        check=True, env=env,
+    )
+
+    commits = collect_commits(repo)
+    assert len(commits) == 1
+    assert commits[0].date.year == 2024
 
 
 def test_normalize_path_known_limitation_literal_rename_syntax() -> None:

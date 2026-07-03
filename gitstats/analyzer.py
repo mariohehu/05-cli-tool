@@ -95,17 +95,33 @@ def _parse_int(token: str) -> int:
     return 0 if token == "-" else int(token)
 
 
+def _parse_commit_date(raw: str) -> datetime:
+    """Parse the `--date=iso-strict` timestamp on a commit's `%ad` line.
+
+    Despite the option's name, git preserves the commit's ORIGINAL recorded UTC
+    offset literally rather than always normalizing it to "+00:00" — a commit
+    authored with a "Z" offset (common for CI/bot-authored commits, since
+    that's what GitHub's API and many git libraries emit) round-trips through
+    `--date=iso-strict` as e.g. "2024-01-01T00:00:00Z". `datetime.fromisoformat()`
+    only accepts a trailing "Z" starting in Python 3.11, but this project
+    declares `requires-python = ">=3.10"` — so parsing such a commit would
+    raise ValueError on 3.10 despite the string being valid ISO-8601.
+    """
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    return datetime.fromisoformat(raw)
+
+
 _BRACE_RENAME_RE = re.compile(r"\{([^{}]*) => ([^{}]*)\}")
 
 
-def _normalize_path(path: str) -> str:
-    """Resolve git's rename-diff path notation to the file's current path.
+def _extract_rename_pair(path: str) -> tuple[str, str] | None:
+    """If `path` is git's rename-diff notation, return (old_path, new_path).
 
     With rename detection on (git's default), numstat renders a renamed file's
     path as either "old.py => new.py" (no shared prefix) or the brace form
-    "{old_sub => new_sub}/tail.py" (shared prefix/suffix). Left unresolved, the
-    literal string would be treated as a distinct "file", splitting the
-    renamed file's history in two and showing a mangled name in the output.
+    "{old_sub => new_sub}/tail.py" (shared prefix/suffix). Returns None for an
+    ordinary (non-renamed) path.
 
     Known, accepted limitation: git's raw numstat output has no escaping to
     distinguish genuine rename notation from a literal filename that
@@ -115,16 +131,58 @@ def _normalize_path(path: str) -> str:
     raw renames), which is out of scope for this tool.
     """
     if "{" in path and "}" in path and " => " in path:
-        return _BRACE_RENAME_RE.sub(lambda m: m.group(2), path)
+        old = _BRACE_RENAME_RE.sub(lambda m: m.group(1), path)
+        new = _BRACE_RENAME_RE.sub(lambda m: m.group(2), path)
+        return old, new
     if " => " in path:
-        return path.split(" => ", 1)[1]
-    return path
+        old, new = path.split(" => ", 1)
+        return old, new
+    return None
+
+
+def _normalize_path(path: str) -> str:
+    """Resolve git's rename-diff path notation to THIS row's rename target.
+
+    This only resolves what a single numstat row says — the file's new name
+    as of that one commit. A file renamed across MULTIPLE commits (a.py ->
+    b.py -> c.py) needs the alias map `parse_git_log` builds separately to
+    collapse all three into one canonical (final) name; left to this function
+    alone, they'd show up as three distinct "files".
+    """
+    pair = _extract_rename_pair(path)
+    return pair[1] if pair else path
 
 
 def parse_git_log(output: str) -> list[Commit]:
     """Parse the output of `run_git_log` into a list of Commit objects (pure)."""
-    commits: list[Commit] = []
     lines = output.splitlines()
+
+    # Pass 1: build a rename alias map so a file renamed across multiple
+    # commits aggregates under one canonical (final) name instead of one
+    # per historical name. git log emits newest-first, so by the time we
+    # reach an OLDER rename ("a.py => b.py"), any MORE RECENT rename of its
+    # target ("b.py => c.py") has already been recorded — resolving through
+    # the alias map built so far always yields the truly final name in one
+    # hop. This also makes the map naturally cycle-safe for a file renamed
+    # back to a name it held earlier (a.py -> b.py -> a.py): each entry is
+    # resolved against the map as it stands at that point, never re-visited,
+    # so there's no chain to follow (and no way to loop) at lookup time.
+    alias: dict[str, str] = {}
+
+    def resolve_alias(name: str) -> str:
+        return alias.get(name, name)
+
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        pair = _extract_rename_pair(parts[2])
+        if pair is None:
+            continue
+        old, new = pair
+        alias[old] = resolve_alias(new)
+
+    commits: list[Commit] = []
     i = 0
     n = len(lines)
     while i < n:
@@ -137,7 +195,7 @@ def parse_git_log(output: str) -> list[Commit]:
         sha = lines[i + 1]
         author = lines[i + 2]
         email = lines[i + 3]
-        date = datetime.fromisoformat(lines[i + 4])
+        date = _parse_commit_date(lines[i + 4])
         commit = Commit(sha=sha, author=author, email=email, date=date)
         i += 5
         # numstat rows until the next mark or EOF.
@@ -152,7 +210,7 @@ def parse_git_log(output: str) -> list[Commit]:
             added, deleted, path = parts
             commit.files.append(
                 FileChange(
-                    path=_normalize_path(path),
+                    path=resolve_alias(_normalize_path(path)),
                     added=_parse_int(added),
                     deleted=_parse_int(deleted),
                 )
